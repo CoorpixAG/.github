@@ -40,3 +40,19 @@ paths = [
   '''\.mdx?$''',
   '''(^|/)\.env(\.[^/]+)?\.example$''',
 ]
+
+# Built-in Azure role definition ids and Microsoft Graph permission ids are the same in every
+# tenant and published by Microsoft; they name a permission, they do not grant one. Listed one by
+# one rather than as a GUID pattern, so a real client secret that happens to look like a GUID is
+# still reported. Add an id here only with the Microsoft page that publishes it.
+#   4633458b-17de-408a-b874-0445c86b69e6  role "Key Vault Secrets User"
+#     https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/security#key-vault-secrets-user
+#   7427e0e9-2fba-42fe-b0c0-848c9e6a8182  Graph delegated permission "offline_access"
+#     https://learn.microsoft.com/graph/permissions-reference#offline_access
+[[allowlists]]
+description = "Published Azure role and Microsoft Graph permission ids (generic rule only)"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''(?i)^4633458b-17de-408a-b874-0445c86b69e6$''',
+  '''(?i)^7427e0e9-2fba-42fe-b0c0-848c9e6a8182$''',
+]
