@@ -1,0 +1,156 @@
+# Helm chart check for the Azure applications (COO-1748).
+#
+# Reusable: a repository calls it from its own .github/workflows/helm-chart.yml on every pull
+# request. It renders the chart with the same values files the deploy uses, so a broken chart
+# fails on the pull request instead of during a deploy, and it stops passwords, client secrets
+# and connection strings from being written into values files. Nothing is applied to a cluster.
+#
+# The gitleaks workflow next to this one scans the commits of a pull request. This one looks at
+# the values files as they are, and also at short passwords that gitleaks does not recognise.
+
+name: helm-chart
+
+on:
+  workflow_call:
+    inputs:
+      chart:
+        description: Path of the chart.
+        type: string
+        default: chart
+      renders:
+        description: |
+          One render per line, as "name: helm arguments". Use the values files of the deploy, in
+          the same order. Leave empty in a repository that already renders its chart elsewhere;
+          then only the secrets check runs.
+        type: string
+        default: ""
+      args:
+        description: |
+          Extra helm arguments for every render, one or more per line. For values the deploy
+          passes with --set; use placeholders, never real values.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CHART: ${{ inputs.chart }}
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The steps below also run when an earlier one failed, so one run shows every problem.
+      - name: No secrets in values files
+        run: |
+          set -o pipefail
+          shopt -s nullglob
+          files=("$CHART"/values*.yaml "$CHART"/values*.yml)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::no values files found in $CHART"
+            exit 1
+          fi
+
+          # Prints the path of every value that looks like a secret, never the value itself.
+          # A key that only names a secret (tlsSecret, secretName) is fine; clientSecret is not.
+          cat > /tmp/secrets.jq <<'JQ'
+          def secret_name:
+            gsub("[_.-]"; "") | ascii_downcase
+            | test("(password|passwd|pwd|passphrase|clientsecret|secretkey|accesskey|accountkey|storagekey|apikey|privatekey|connectionstring|connstr|token|sastoken)$");
+          def secret_value:
+            test("(AccountKey|SharedAccessKey|SharedAccessSignature|Password|Pwd)=[^;\\s]"; "i")
+            or test("[a-z][a-z0-9+.-]*://[^/\\s:@]*:[^/\\s@]+@"; "i")
+            or test("-----BEGIN [A-Z ]*PRIVATE KEY-----");
+          def filled: type == "string" and length > 0 or type == "number";
+          paths as $p
+          | getpath($p) as $v
+          | if ($v | type) == "object" then
+              # Environment entries: {name: DB_PASSWORD, value: ...}
+              select(($v.name | type) == "string" and ($v.name | secret_name) and ($v.value | filled))
+              | ($p + ["value"])
+            else
+              select(($v | filled) and
+                ((($p[-1] | type) == "string" and ($p[-1] | secret_name))
+                 or (($v | type) == "string" and ($v | secret_value))))
+              | $p
+            end
+          | map(tostring) | join(".")
+          JQ
+
+          failed=0
+          for file in "${files[@]}"; do
+            yq -o=json '.' "$file" > /tmp/values.json
+            found=$(jq -r -f /tmp/secrets.jq /tmp/values.json | sort -u)
+            while IFS= read -r path; do
+              [ -z "$path" ] && continue
+              echo "::error file=$file::$path holds a value that looks like a secret. Put it in Key Vault and rotate it: the pull request keeps it in the history."
+              failed=1
+            done <<< "$found"
+          done
+          [ "$failed" -eq 0 ] && echo "no secrets found in: ${files[*]}"
+          exit "$failed"
+
+      - name: Shared gitleaks config
+        if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CoorpixAG/.github
+          ref: main
+          path: .coorpix-gitleaks
+          sparse-checkout: gitleaks
+          persist-credentials: false
+
+      - name: gitleaks on the chart
+        if: ${{ !cancelled() }}
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          config=.coorpix-gitleaks/gitleaks/gitleaks.toml
+          [ -f .gitleaks.toml ] && config=.gitleaks.toml
+          /tmp/gitleaks dir "$CHART" --config "$config" --redact --no-banner --verbose --exit-code 1
+
+      # No version, like the deploy workflows: the check should use the Helm the deploy will use.
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        if: ${{ !cancelled() && inputs.renders != '' }}
+
+      - name: Lint and render the chart
+        if: ${{ !cancelled() && inputs.renders != '' }}
+        env:
+          RENDERS: ${{ inputs.renders }}
+          ARGS: ${{ inputs.args }}
+        run: |
+          helm version --short
+          read -r -d '' -a common <<< "$ARGS" || true
+          failed=0
+          count=0
+          while IFS= read -r line; do
+            [ -z "${line// /}" ] && continue
+            name=${line%%:*}
+            read -r -a args <<< "${line#*:}"
+            count=$((count + 1))
+            echo "::group::$name"
+            # helm lint only warns when a required value is missing; helm template fails.
+            helm lint "$CHART" "${args[@]}" "${common[@]}" \
+              || { echo "::error::helm lint failed for $name"; failed=1; }
+            if helm template ci "$CHART" "${args[@]}" "${common[@]}" > /tmp/rendered.yaml; then
+              echo "rendered $(grep -c '^kind:' /tmp/rendered.yaml) objects"
+            else
+              echo "::error::helm template failed for $name"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done <<< "$RENDERS"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no renders given"
+            failed=1
+          fi
+          exit "$failed"
